@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+pydantic
+psutil
+requests
+streamlit
+streamlit-autorefresh
+pandas
+numpy
+plotly
+scikit-learn
+# для збірки .exe:
+# pyinstaller
