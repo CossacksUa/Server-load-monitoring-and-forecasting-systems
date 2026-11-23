@@ -154,10 +154,12 @@ def api(method, path, params=None, json_body=None, timeout=4):
         return None, "API повернуло некоректну відповідь"
 
 
-def fetch_data(hostname=None, limit=30):
+def fetch_data(hostname=None, limit=30, since_minutes=None):
     params = {"limit": limit}
     if hostname:
         params["hostname"] = hostname
+    if since_minutes and hostname:
+        params["since_minutes"] = since_minutes
     data, err = api("GET", "/metrics", params=params)
     return (data if isinstance(data, list) else []), err
 
@@ -231,9 +233,40 @@ def is_offline(row):
         return True
 
 
+def gap_threshold(ts):
+    """Пауза між точками, більша за яку вважається розривом у даних (агент був вимкнений)."""
+    step = ts.diff().dt.total_seconds().median()
+    if pd.isna(step) or step <= 0:
+        return 60.0
+    return max(4 * step, 60.0)
+
+
+def last_continuous_segment(s):
+    """Частина ряду після останнього розриву в даних (для прогнозу)."""
+    if len(s) < 3:
+        return s
+    dt = s["ts"].diff().dt.total_seconds()
+    gaps = dt[dt > gap_threshold(s["ts"])]
+    return s.loc[gaps.index[-1]:] if len(gaps) else s
+
+
+def with_gaps(df):
+    """Додає порожні рядки в місцях розривів, щоб графік не тягнув лінію через години без даних."""
+    if len(df) < 3:
+        return df
+    d = df.sort_values("ts").reset_index(drop=True)
+    dt = d["ts"].diff().dt.total_seconds()
+    idx = dt[dt > gap_threshold(d["ts"])].index
+    if len(idx) == 0:
+        return d
+    step = float(dt.median())
+    fillers = pd.DataFrame({"ts": [d.loc[i - 1, "ts"] + pd.Timedelta(seconds=step) for i in idx]})
+    return pd.concat([d, fillers], ignore_index=True).sort_values("ts").reset_index(drop=True)
+
+
 def forecast(df, column, steps=10, window=60):
     """Лінійний тренд за останніми `window` вимірюваннями, екстраполяція на `steps` кроків уперед."""
-    s = df[["ts", column]].dropna().tail(window)
+    s = last_continuous_segment(df[["ts", column]].dropna()).tail(window)
     if len(s) < 8:
         return None
     t = (s["ts"] - s["ts"].iloc[0]).dt.total_seconds().to_numpy()
@@ -264,7 +297,7 @@ def eta_message(f, threshold=90.0):
 
 def draw_forecast_chart(df, column_name, title, color_line, y_axis_title):
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=df["ts"], y=df[column_name], name=title, line=dict(color=color_line, width=3)))
+    fig.add_trace(go.Scatter(x=with_gaps(df)["ts"], y=with_gaps(df)[column_name], name=title, line=dict(color=color_line, width=3)))
     f = forecast(df, column_name)
     if f:
         last_val = df[column_name].dropna().iloc[-1]
@@ -272,7 +305,8 @@ def draw_forecast_chart(df, column_name, title, color_line, y_axis_title):
         fig.add_trace(go.Scatter(x=[last_ts] + f["ts"], y=[last_val] + list(f["pred"]),
                                  name="Прогноз (лінійний тренд)", line=dict(color="#f38ba8", dash="dash")))
     fig.update_layout(height=350, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      margin=dict(l=0, r=0, t=10, b=40), xaxis_title="Час", yaxis_title=y_axis_title)
+                      margin=dict(l=0, r=0, t=30, b=40), xaxis_title="Час", yaxis_title=y_axis_title,
+                      legend=dict(orientation="h", y=1.12, x=0), uirevision="keep")
     return fig, f
 
 
@@ -555,21 +589,27 @@ else:
 
         # --- СТОРІНКА 3: ДЕТАЛЬНИЙ ОГЛЯД СЕРВЕРА ---
         else:
-            detail_data, detail_err = fetch_data(selected_host, limit=300)
-            if detail_data:
-                df = pd.DataFrame(detail_data)
-            else:
-                df = host_map[selected_host].copy()
-                if detail_err:
-                    st.warning(f"Не вдалося завантажити розширену історію: {detail_err}")
-            df["ts"] = pd.to_datetime(df["timestamp"], errors="coerce")
-            latest = df.iloc[-1].to_dict()
+            latest = host_map[selected_host].iloc[-1].to_dict()
             offline = is_offline(latest)
             alias = get_display_name(selected_host)
             os_type = settings.get(selected_host, {}).get("os_type", "Unknown")
 
             st.title(f"{get_os_icon(os_type)} Детально: {alias}")
             st.caption(f"**Hostname:** `{selected_host}` | Status: **{'🔴 OFFLINE' if offline else '🟢 ONLINE'}** | Останнє оновлення: {latest.get('timestamp', 'N/A')}")
+
+            period_options = {"15 хв": 15, "1 год": 60, "6 год": 360, "24 год": 1440, "7 днів": 10080}
+            period_label = st.radio("Період графіків", list(period_options), index=1, horizontal=True, key="history_period")
+            detail_data, detail_err = fetch_data(selected_host, limit=400, since_minutes=period_options[period_label])
+            if detail_data:
+                df = pd.DataFrame(detail_data)
+            else:
+                df = host_map[selected_host].copy()
+                if detail_err:
+                    st.warning(f"Не вдалося завантажити історію за період: {detail_err}")
+                else:
+                    st.info("За обраний період даних немає — показано останні записи.")
+            df["ts"] = pd.to_datetime(df["timestamp"], errors="coerce")
+            dg = with_gaps(df)
 
             # 1. СЕКЦІЯ РЕСУРСІВ
             st.subheader("⚙️ Ресурси")
@@ -587,11 +627,11 @@ else:
 
             if df[["cpu_temp", "mb_temp"]].notna().any().any():
                 fig_temp = go.Figure()
-                fig_temp.add_trace(go.Scatter(x=df["ts"], y=df['cpu_temp'], name='CPU Temp (°C)', line=dict(color='#f38ba8')))
-                fig_temp.add_trace(go.Scatter(x=df["ts"], y=df['mb_temp'], name='Motherboard (°C)', line=dict(color='#fab387')))
+                fig_temp.add_trace(go.Scatter(x=dg["ts"], y=dg['cpu_temp'], name='CPU Temp (°C)', line=dict(color='#f38ba8')))
+                fig_temp.add_trace(go.Scatter(x=dg["ts"], y=dg['mb_temp'], name='Motherboard (°C)', line=dict(color='#fab387')))
                 fig_temp.update_layout(
                     height=300, margin=dict(l=0, r=0, t=10, b=40), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                    xaxis_title="Час", yaxis_title="Температура (°C)"
+                    xaxis_title="Час", yaxis_title="Температура (°C)", uirevision="keep"
                 )
                 st.plotly_chart(fig_temp, use_container_width=True, config={'scrollZoom': True})
             else:
@@ -607,11 +647,11 @@ else:
             with m4: st.metric("💾 Запис на диск", f"{latest.get('disk_write_mbps', 0.0)} MB/s")
 
             fig_net = go.Figure()
-            fig_net.add_trace(go.Scatter(x=df["ts"], y=df['net_sent_kbps'], fill='tozeroy', name='Віддача (KB/s)', line=dict(color='#a6e3a1')))
-            fig_net.add_trace(go.Scatter(x=df["ts"], y=df['net_recv_kbps'], fill='tozeroy', name='Завантаження (KB/s)', line=dict(color='#fab387')))
+            fig_net.add_trace(go.Scatter(x=dg["ts"], y=dg['net_sent_kbps'], fill='tozeroy', name='Віддача (KB/s)', line=dict(color='#a6e3a1')))
+            fig_net.add_trace(go.Scatter(x=dg["ts"], y=dg['net_recv_kbps'], fill='tozeroy', name='Завантаження (KB/s)', line=dict(color='#fab387')))
             fig_net.update_layout(
                 height=300, margin=dict(l=0, r=0, t=10, b=40), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                xaxis_title="Час", yaxis_title="Швидкість (KB/s)"
+                xaxis_title="Час", yaxis_title="Швидкість (KB/s)", uirevision="keep"
             )
             st.plotly_chart(fig_net, use_container_width=True, config={'scrollZoom': True})
             st.markdown("---")
@@ -629,7 +669,7 @@ else:
 
             # 4. ПРОГНОЗ
             st.subheader("📊 Аналітика та прогноз")
-            st.caption("Лінійний тренд за останніми ~60 вимірюваннями, прогноз на 10 кроків уперед.")
+            st.caption("Лінійний тренд за останніми ~60 точками безперервного відрізка (після останнього розриву в даних), прогноз на 10 кроків уперед.")
             tab_cpu, tab_ram = st.tabs(["🖥️ Прогноз CPU", "📦 Прогноз RAM"])
             for tab, column, title, color, y_title in (
                 (tab_cpu, 'cpu_percent', 'Поточне CPU', '#89b4fa', 'Завантаження CPU (%)'),

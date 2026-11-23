@@ -10,6 +10,7 @@ import datetime
 import hmac
 import json
 import logging
+import math
 import multiprocessing
 import os
 import secrets
@@ -155,6 +156,7 @@ def init_db():
                     conn.execute(f"ALTER TABLE system_metrics ADD COLUMN {name} REAL DEFAULT 0.0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_host_id ON system_metrics(hostname, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_ts ON system_metrics(timestamp)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_host_ts ON system_metrics(hostname, timestamp)")
             # Для баз, створених старою версією: заповнюємо таблицю хостів
             conn.execute("""
                 INSERT OR IGNORE INTO hosts (hostname, last_seen)
@@ -415,14 +417,51 @@ def _row_to_dict(row, now):
     return item
 
 
+HISTORY_COLUMNS = ("cpu_percent", "cpu_temp", "mb_temp", "ram_percent", "disk_percent", "net_sent_kbps",
+                   "net_recv_kbps", "net_total_sent_mb", "net_total_recv_mb", "disk_read_mbps", "disk_write_mbps")
+
+
+def _history(conn, hostname, minutes, max_points, now):
+    """Історія хоста за останні `minutes` хвилин. Якщо точок занадто багато — усереднюється по часових
+    інтервалах (пробіли в даних лишаються пробілами, без вигаданих значень)."""
+    cutoff = (now - datetime.timedelta(minutes=minutes)).strftime(TS_FORMAT)
+    bucket_sec = math.ceil(minutes * 60 / max_points)
+    if bucket_sec <= 6:  # поблизу інтервалу агента — віддаємо сирі рядки
+        rows = conn.execute(
+            "SELECT * FROM system_metrics WHERE hostname = ? AND timestamp >= ? ORDER BY id ASC LIMIT 5000",
+            (hostname, cutoff)).fetchall()
+        return [_row_to_dict(r, now) for r in rows]
+    avgs = ", ".join(f"AVG({c}) AS {c}" for c in HISTORY_COLUMNS)
+    rows = conn.execute(
+        f"SELECT MAX(timestamp) AS timestamp, hostname, {avgs} FROM system_metrics "
+        "WHERE hostname = ? AND timestamp >= ? "
+        "GROUP BY CAST(strftime('%s', timestamp) AS INTEGER) / ? ORDER BY MAX(id) ASC",
+        (hostname, cutoff, bucket_sec)).fetchall()
+    result = []
+    for r in rows:
+        item = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in dict(r).items()}
+        item["top_processes"], item["gpu_info"] = [], []
+        try:
+            age = (now - datetime.datetime.strptime(item["timestamp"], TS_FORMAT)).total_seconds()
+            item["age_seconds"] = max(0.0, age)
+        except (TypeError, ValueError):
+            item["age_seconds"] = None
+        result.append(item)
+    return result
+
+
 @app.get("/api/metrics", dependencies=[Depends(require_admin)])
 def get_metrics(hostname: Optional[str] = Query(None, max_length=255),
-                limit: int = Query(300, ge=1, le=5000)):
-    """Останні `limit` записів для кожного хоста (або тільки для `hostname`), від старих до нових.
+                limit: int = Query(300, ge=1, le=5000),
+                since_minutes: Optional[int] = Query(None, ge=1, le=10080)):
+    """Без since_minutes: останні `limit` записів для кожного хоста (або тільки для `hostname`), від старих до нових.
+    З since_minutes (потрібен hostname): історія за часове вікно, не більше `limit` точок.
     Поле age_seconds — скільки секунд тому надійшов запис (за годинником сервера)."""
     now = datetime.datetime.now()
     result = []
     with db() as conn:
+        if since_minutes and hostname:
+            return _history(conn, hostname, since_minutes, max(limit, 50), now)
         if hostname:
             hosts = [hostname]
         else:
